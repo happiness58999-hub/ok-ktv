@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>KTV 點歌台</title>
+<style>
+:root{--bg:#1b1035;--panel:#2a1a4d;--line:#4a347a;--text:#fff6e9;--dim:#bcaadd;--hot:#ff5c8a;--gold:#ffd166}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.4 system-ui,"PingFang TC",sans-serif;height:100dvh;overflow:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#app{display:grid;grid-template-columns:1fr minmax(260px,34%);height:100%}
+#stage{display:flex;flex-direction:column;min-height:0;background:#000}
+#screen{flex:1;min-height:0}
+#player{width:100%;height:100%}
+#bar{display:flex;gap:8px;align-items:center;padding:6px 8px;background:var(--panel)}
+#now{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--gold);font-weight:700}
+aside{display:flex;flex-direction:column;min-height:0;border-left:2px solid var(--hot)}
+.row{display:flex;gap:6px;padding:6px}
+input{flex:1;min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:16px}
+button{background:var(--line);color:var(--text);border:0;border-radius:8px;padding:8px 10px;font:inherit;white-space:nowrap}
+button.hot{background:var(--hot);color:#1b1035;font-weight:700}
+nav button{flex:1;background:none;color:var(--dim)}
+nav button.on{background:var(--panel);color:var(--gold)}
+ul{list-style:none;padding:0 6px;overflow-y:auto;flex:1;min-height:0}
+li{display:flex;gap:6px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+li span{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+li.playing span{color:var(--gold);font-weight:700}
+#msg{padding:4px 8px;color:var(--dim);font-size:13px}
+#setup{position:fixed;inset:0;background:var(--bg);display:flex;flex-direction:column;justify-content:center;gap:12px;padding:24px;max-width:520px;margin:auto;z-index:2}
+#setup input{flex:none}
+[hidden]{display:none!important}
+@media(orientation:portrait){#app{grid-template-columns:1fr;grid-template-rows:auto 1fr}#screen{flex:none;aspect-ratio:16/9}aside{border:0}}
+</style>
+</head>
+<body>
+<div id="setup">
+  <h1>KTV 點歌台</h1>
+  <p>貼上 Google OAuth 用戶端 ID，再登入你的 YouTube 帳號。</p>
+  <input id="cid" placeholder="xxxx.apps.googleusercontent.com">
+  <button class="hot" id="login">登入 YouTube</button>
+  <p id="err"></p>
+</div>
+<div id="app">
+  <section id="stage">
+    <div id="screen"><div id="player"></div></div>
+    <div id="bar"><div id="now">還沒有歌，去點一首</div>
+      <button class="hot" id="next">下一首</button>
+      <button id="full">全螢幕</button></div>
+  </section>
+  <aside>
+    <form class="row" id="search"><input id="q" placeholder="歌名、歌手或 YouTube 網址"><button class="hot">搜尋</button></form>
+    <nav class="row"><button data-tab="queue" class="on">已點歌曲</button><button data-tab="results">搜尋結果</button><button data-tab="lists">我的清單</button></nav>
+    <ul id="queue"></ul><ul id="results" hidden></ul><ul id="lists" hidden></ul>
+    <div id="msg" aria-live="polite"></div>
+  </aside>
+</div>
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $=id=>document.getElementById(id);
+let token,tokenClient,ktv,player,ready=false,queue=[],current=null,timer;
+const gone=new Set();
+const say=t=>{$('msg').textContent=t};
+const load=k=>{try{return localStorage.getItem(k)}catch(e){return null}};
+$('cid').value=load('cid')||'';
+
+window.onYouTubeIframeAPIReady=()=>{
+  player=new YT.Player('player',{width:'100%',height:'100%',playerVars:{playsinline:1,rel:0},events:{
+    onReady:()=>{ready=true;play()},
+    onStateChange:e=>{if(e.data===YT.PlayerState.ENDED)advance()},
+    onError:()=>say('這首無法在網頁播放，請按「下一首」')
+  }});
+};
+
+$('login').onclick=()=>{
+  const id=$('cid').value.trim();
+  if(!id||!window.google){$('err').textContent='請填入 ID，並確認網路正常';return}
+  try{localStorage.setItem('cid',id)}catch(e){}
+  tokenClient=google.accounts.oauth2.initTokenClient({client_id:id,scope:'https://www.googleapis.com/auth/youtube',
+    callback:async r=>{
+      if(!r.access_token){$('err').textContent='登入沒有完成，請再試一次';return}
+      token=r.access_token;$('setup').hidden=true;
+      try{await start()}catch(e){say(e.message)}
+    }});
+  tokenClient.requestAccessToken();
+};
+
+async function api(path,params,method='GET',body){
+  const r=await fetch('https://www.googleapis.com/youtube/v3/'+path+'?'+new URLSearchParams(params),
+    {method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
+  if(r.status===401){$('setup').hidden=false;throw Error('登入過期，請重新登入')}
+  if(r.status===204)return{};
+  const d=await r.json();
+  if(!r.ok){
+    const why=d.error?.errors?.[0]?.reason||r.status;
+    throw Error(/quota|rateLimit/i.test(why)?'今天的 API 用量已達上限':'YouTube 回應錯誤：'+why);
+  }
+  return d;
+}
+async function all(path,params){
+  let out=[],pageToken='';
+  do{const d=await api(path,{...params,maxResults:50,pageToken});out.push(...d.items);pageToken=d.nextPageToken}while(pageToken);
+  return out;
+}
+const toSong=i=>({id:i.id,vid:i.snippet.resourceId.videoId,title:i.snippet.title});
+const usable=s=>!['Private video','Deleted video'].includes(s.title);
+
+async function start(){
+  const lists=await all('playlists',{part:'snippet',mine:true});
+  ktv=lists.find(l=>/ktv/i.test(l.snippet.title));
+  if(!ktv){
+    if(!confirm('找不到名稱含 KTV 的播放清單，要建立一份私人的嗎？'))return say('需要 KTV 清單才能點歌');
+    ktv=await api('playlists',{part:'snippet,status'},'POST',{snippet:{title:'KTV'},status:{privacyStatus:'private'}});
+    lists.push(ktv);
+  }
+  renderLists(lists.filter(l=>l.id!==ktv.id));
+  await refresh();
+  clearInterval(timer);
+  timer=setInterval(()=>refresh().catch(e=>say(e.message)),60000);
+}
+async function refresh(){
+  const items=await all('playlistItems',{part:'snippet',playlistId:ktv.id});
+  queue=items.map(toSong).filter(s=>usable(s)&&!gone.has(s.id));
+  render();play();
+}
+function play(){
+  if(!ready||!queue.length)return;
+  if(current&&queue.some(s=>s.id===current.id))return;
+  current=queue[0];
+  player.loadVideoById(current.vid);
+  render();
+}
+async function advance(){
+  if(!current)return;
+  const done=current;
+  gone.add(done.id);current=null;
+  queue=queue.filter(s=>s.id!==done.id);
+  if(!queue.length)player.stopVideo();
+  render();play();
+  try{await api('playlistItems',{id:done.id},'DELETE')}catch(e){say(e.message)}
+}
+
+function row(ul,title,buttons){
+  const li=document.createElement('li'),span=document.createElement('span');
+  span.textContent=title;li.append(span);
+  for(const[label,fn]of buttons){
+    const b=document.createElement('button');b.textContent=label;
+    b.onclick=async()=>{b.disabled=true;try{await fn()}catch(e){say(e.message)}b.disabled=false};
+    li.append(b);
+  }
+  ul.append(li);return li;
+}
+function render(){
+  $('queue').replaceChildren();
+  $('now').textContent=current?current.title:'還沒有歌，去點一首';
+  queue.forEach(s=>{
+    const playing=s.id===current?.id;
+    const li=row($('queue'),s.title,playing?[]:[['插播',()=>cut(s)],['刪除',()=>remove(s)]]);
+    if(playing)li.className='playing';
+  });
+}
+async function remove(s){
+  await api('playlistItems',{id:s.id},'DELETE');
+  gone.add(s.id);queue=queue.filter(x=>x.id!==s.id);render();
+}
+async function cut(s){
+  const pos=current?1:0;
+  await api('playlistItems',{part:'snippet'},'PUT',{id:s.id,snippet:{playlistId:ktv.id,position:pos,resourceId:{kind:'youtube#video',videoId:s.vid}}});
+  queue=queue.filter(x=>x.id!==s.id);queue.splice(pos,0,s);render();
+}
+async function add(vid,next){
+  if(!ktv)throw Error('請先登入並建立 KTV 清單');
+  const d=await api('playlistItems',{part:'snippet'},'POST',{snippet:{playlistId:ktv.id,resourceId:{kind:'youtube#video',videoId:vid}}});
+  const s=toSong(d);queue.push(s);render();play();
+  if(next&&current?.id!==s.id)await cut(s);
+  say((next?'已插播：':'已點：')+s.title);
+}
+async function copy(listId){
+  if(!ktv)throw Error('請先登入並建立 KTV 清單');
+  const have=new Set(queue.map(s=>s.vid));
+  const items=(await all('playlistItems',{part:'snippet',playlistId:listId})).map(toSong);
+  let n=0;
+  for(const s of items){
+    if(!usable(s)||have.has(s.vid))continue;
+    await add(s.vid);have.add(s.vid);say('複製中，已加 '+(++n)+' 首');
+  }
+  say('複製完成，共加 '+n+' 首');
+}
+function renderLists(lists){
+  $('lists').replaceChildren();
+  lists.forEach(l=>row($('lists'),l.snippet.title,[['整份加入',()=>copy(l.id)]]));
+}
+function tab(name){
+  for(const b of document.querySelectorAll('nav button'))b.classList.toggle('on',b.dataset.tab===name);
+  for(const id of['queue','results','lists'])$(id).hidden=id!==name;
+}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.tab));
+
+$('search').onsubmit=async e=>{
+  e.preventDefault();
+  const q=$('q').value.trim();if(!q)return;
+  try{
+    if(/youtu\.?be/.test(q)){
+      const u=new URL(q.startsWith('http')?q:'https://'+q);
+      const vid=u.searchParams.get('v')||(u.hostname==='youtu.be'?u.pathname.slice(1):u.pathname.match(/\/(?:shorts|live)\/([\w-]+)/)?.[1]);
+      const list=u.searchParams.get('list');
+      if(vid)await add(vid);else if(list)await copy(list);else say('看不懂這個網址');
+    }else{
+      const d=await api('search',{part:'snippet',type:'video',videoEmbeddable:true,maxResults:15,q:q+' KTV 伴奏'});
+      $('results').replaceChildren();
+      d.items.forEach(i=>{
+        const title=new DOMParser().parseFromString(i.snippet.title,'text/html').body.textContent;
+        row($('results'),title,[['點歌',()=>add(i.id.videoId)],['插播',()=>add(i.id.videoId,true)]]);
+      });
+      tab('results');
+    }
+    $('q').value='';
+  }catch(err){say(err.message)}
+};
+$('next').onclick=advance;
+$('full').onclick=()=>{
+  const el=document.documentElement;
+  if(document.fullscreenElement)document.exitFullscreen();
+  else if(el.requestFullscreen)el.requestFullscreen().then(()=>screen.orientation?.lock?.('landscape')).catch(()=>{});
+  else say('iPhone：請用「分享 → 加入主畫面」開啟，即可滿版');
+  navigator.wakeLock?.request('screen').catch(()=>{});
+};
+</script>
+</body>
+</html>
